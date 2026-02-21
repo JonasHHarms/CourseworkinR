@@ -1,0 +1,567 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{hyperref}
+\usepackage[table]{xcolor}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{natbib}
+\usepackage{setspace}
+\doublespacing
+
+\title{Credit Scoring Model: Probability of Default Estimation}
+\author{Jonas Harms}
+\date{February 1, 2026}
+
+\begin{document}
+
+\maketitle
+
+\section{Introduction}
+Based on the 15,000 default observations, I model a given firms probability of default based on
+the parameters total assets, sales, EBITDA margin, leverage, liquidity ratio, interest coverage ratio and dummy
+variables for the construction, energy, manufacturing, retail industries, if the firms auditor is part of the big 4, 
+if the firms debt is rated as high yield and if the firm is owned by a private equity investor or privately held. 
+With these parameters I achieve a AIC of $\approx 2050$ and acceptable discriminatory power based on an AUC of 0.76.
+
+
+\section{Model Development}
+\subsection{Data Preprocessing}
+The dataset contained missing values in \texttt{interest\_coverage} and \texttt{esg\_score}.
+I imputed them via predictive mean matching (MICE, $m=5$), conditioned on \texttt{roa},
+\texttt{liquidity\_ratio}, and \texttt{firm\_age\_years}. I divided the large numerical variables 
+Sales, Assets, Equity, and Debt by 1,000,000 to express values in millions and improve coefficient interpretability.
+Lastly I winsorized the observations smaller than the 1\%st percentile or larger than the 99\%th percentile, to address skewness 
+and mitigate outlier influence.
+A notable observation I made while deriving additional predictors from the columns via accounting identities, is 
+that the provided \texttt{roa} equals EBITDA/Assets rather than the conventional Net Income/Assets. 
+For my model this is acceptable, as this way the ratio excludes effects 
+captured separately in the leverage and interest coverage variables.
+For the categorical variables I omitted reference categories (public ownership, unrated debt, other region) to prevent multicollinearity.
+The baseline feature set comprised 28 predictors.
+
+\subsection{Variable Selection}
+I started with a baseline logistic regression model where $PD_i = \Pr(\text{default\_flag}_i = 1)$ and $\mathbf{X}_i$
+contains all 28 predictors.
+
+\begin{equation}
+\text{logit}(PD_i) = \beta_0 + \boldsymbol{\beta}^\top \mathbf{X}_i
+\end{equation}
+
+I then applied iterative variable selection to identify and remove not significant predictors:
+\begin{enumerate}
+    \item \textbf{Correlation analysis}
+
+        I start with checking the Correlations to avoid multicollinearity,
+        visualised in the following table:
+
+        \begin{figure}[H]
+        \centering
+        \includegraphics[width=0.8\textwidth]{~/Documents/Risk/CorrRisk2.png}
+        \caption{Correlation Matrix of Numeric Predictors.}
+        \label{fig:corr}
+        \end{figure}
+
+        As expected, items directly related via financial statements \texttt{total\_assets}, \texttt{total\_debt} and \texttt{equity}
+        or that are ratios of the same values like with \texttt{leverage}, \texttt{roa}, \texttt{interest\_coverage} 
+        and \texttt{EBITDA\_margin}, have high correlations. While I do not drop any variables at this point, the relationships
+        are important to sanity-check the final model later.
+
+    \item \textbf{Bidirectional stepwise selection}
+
+        The main selection method I relied on was fitting different variable combinations
+        on the whole dataset. I then check which variables improve or degrade the model when included, based on the AIC.
+        The lowest possible AIC I was able to determine came from the following combination of variables:
+        \begin{table}[H]
+        \centering
+        \caption{Results of stepwise selection}
+        \begin{tabular}[width=5\textwidth]{@{}llcccl@{}}
+        \toprule
+        Coefficient & Estimate & St.Err & z & p & \\
+        \midrule
+            (Intercept)&-4.045639&0.347431&-11.644&$<2e-16$&${***}$\\
+            total\_assets&0.004047&0.001219&3.321&0.000898&${***}$\\
+            sales&-0.005420&0.001591&-3.408&0.000655&${***}$\\
+            ebitda\_margin&-2.377171&1.111465&-2.139&0.032454&${*}$\\
+            leverage&1.544987&0.439008&3.519&0.000433&${***}$\\
+            liquidity\_ratio&-0.129215&0.116920&-1.105&0.269090& \\
+            interest\_coverage&-0.110968&0.028992&-3.828&0.000129&${***}$\\
+            industry\_construction1&0.558278&0.217124&2.571&0.010134&${*}$\\
+            industry\_energy1&0.672824&0.233866&2.877&0.004015&${**}$\\
+            industry\_manufacturing1&0.392184&0.189855&2.066&0.038856&${*}$\\
+            industry\_retail1&0.424372&0.207232&2.048&0.040578&${*}$\\
+            auditor\_big41&-0.536225&0.139297&-3.850&0.000118&${***}$\\
+            high\_yield1&0.154004&0.143615&1.072&0.283568&\\
+            private\_eq\_owned1&0.381337&0.200239&1.904&0.056857&${.}$\\
+            private1&0.274711&0.157939&1.739&0.081972&${.}$\\
+        \bottomrule
+        \multicolumn{4}{l}{$^{***}p<0.001$, $^{**}p<0.01$, $^*p<0.05$, $^.p<0.1$} \\
+        \end{tabular}
+        \end{table}
+
+        The variables \texttt{liquidity\_ratio} and \texttt{high\_yield} are shown to not be 
+        statistically significantly different from 0 at the 90\% confidence level. 
+        I therefore attempted to remove them, however this lowered the model's predictive power as measured by AIC and McFaddens R2. 
+        This indicates that they are still significant in aggregate, even if not on an individual level.
+        At this point, no single variable addition/removal improves AIC below the current model, as shown in the following table: 
+
+        \begin{table}[H]
+        \centering
+        \caption{Effect of adding or removing variables}
+        \begin{tabular}[width=5\textwidth]{@{}clcc@{}}
+        \toprule
+        Action & Coefficient &  Deviance & AIC  \\
+        \midrule
+            $-$&industry\_manufacturing1&2531.2&2559.2\\
+            $+$&board\_size1&2527.6&2559.6\\
+            $-$&industry\_retail&2531.9&2559.9\\
+            $+$&EU\_Core&2527.9&2559.9\\
+            $-$&private\_eq\_owned1&2531.9&2559.9\\
+            $+$&Asia1&2528.0&2560.0\\
+            $+$&US1&2528.0&2560.0\\
+            $+$&asset\_turnover1&2528.4&2560.4\\
+            $+$&investment\_grade1&2528.4&2560.4\\
+            $+$&industry\_tech&2528.5&2560.5\\
+            $-$&ebitda\_margin&2532.5&2560.5\\
+            $-$&liquidity\_ratio&2532.5&2560.5\\
+            $+$&industry\_transport1&2528.6&2560.6\\
+            $+$&esg\_score&2528.9&2560.9\\
+            $+$&EU\_peripheral&2528.9&2560.9\\
+            $+$&equity1&2528.9&2560.9\\
+            $+$&has\_bank\_covenants1&2529.0&2561.0\\
+            $+$&ebitda1&2529.0&2561.0\\
+            $+$&roa&2529.0&2561.0\\
+            $+$&total\_debt1&2529.0&2561.0\\
+            $+$&family\_owned1&2529.0&2561.0\\
+            $+$&firm\_age\_years1&2529.1&2561.1\\
+            $+$&industry\_healthcare&2529.1&2561.1\\
+            $-$&private&2533.1&2561.1\\
+            $-$&high\_yield1&2534.8&2562.8\\
+            $-$&industry\_energy&2536.3&2564.3\\
+            $-$&sales&2537.5&2565.5\\
+            $-$&total\_assets1&2538.2&2566.2\\
+            $-$&industry\_construction&2538.5&2566.5\\
+            $-$&auditor\_big41&2540.7&2568.7\\
+            $-$&leverage1&2542.3&2570.3\\
+            $-$&interest\_coverage&2552.8&2580.8\\
+        \bottomrule
+        \end{tabular}
+        \end{table}
+
+
+    \item \textbf{LASSO} ($\alpha=1$) and \textbf{Ridge} ($\alpha=0$) with 10-fold cross-validation 
+            
+        I use Ridge and LASSO shirncage, to verify that no predictors can be shrunken to 0 or dropped from the model.
+        \begin{table}[H]
+        \centering
+        \caption{results of Ridge and Lasso}
+        \begin{tabular}[width=5\textwidth]{@{}lcc@{}}
+        \toprule
+            Coefficient &  Ridge & Lasso \\
+        \midrule
+            Intercept& -4.0429& -4.0329\\
+            total\_assets&0.0027&0.0034\\
+            sales& -0.0029& -0.0037\\
+            ebitda\_margin&-2.2472& -1.7639\\
+            leverage& 1.4138& 1.3993\\
+            liquidity\_ratio&-0.1785& -0.1874\\
+            interest\_coverage&-0.0820&-0.1069\\
+            industry\_construction1&0.5312& 0.5768\\
+            industry\_energy1&0.5400&0.5746\\
+            industry\_manufacturing1&0.2092&0.2324\\
+            industry\_retail1&0.2585&0.2924\\
+            auditor\_big41&-0.3874&-0.4135\\
+            high\_yield1&0.2785&0.2964\\
+            private\_eq\_owned1&0.2704&0.2890\\
+            private1& 0.2440&0.2630\\
+            \bottomrule
+        \end{tabular}
+        \end{table}
+            The resulting observations support moving forward:
+            \begin{itemize}
+                \item \textbf{Ridge} ($\alpha=0$, $\lambda_{min}=0.00153$): More aggressive 
+                      shrinkage of small coefficients,
+                      suggesting some overfitting risk in unregularized estimates.
+                        \begin{figure}[H]
+                            \centering
+                            \includegraphics[width=0.8\textwidth]{~/Documents/Risk/Ridge.png}
+                            \caption{Ridge Cross Validation Results}
+                        \end{figure}
+                \item \textbf{LASSO} ($\alpha=1$, $\lambda_{min}=7.615e-05$): No coefficients 
+                      shrunk to exactly zero, supporting the stepwise selection. Sales and 
+                      debt coefficients remain small due to scale differences (millions).
+                        \begin{figure}[H]
+                            \centering
+                            \includegraphics[width=0.8\textwidth]{~/Documents/Risk/lasso.png}
+                            \caption{LASSO Cross Validation Results}
+                        \end{figure}
+                \item \textbf{10-fold CV deviance}: Ridge = $6.37\%$, LASSO = $6.48\%$. 
+                      Minimal difference suggests stepwise selection achieved good balance 
+                      without requiring strong regularization.
+            \end{itemize}
+
+        \item \textbf{Variance Inflation Factors} 
+
+         Returning to the correlations, I verify that no excess multicollinearity remained in the model.
+        \begin{table}[H]
+        \centering
+        \caption{Variance Inflation Factors}
+        \begin{tabular}[width=5\textwidth]{@{}lc@{}}
+        \toprule
+            Coefficient & Factor \\
+        \midrule
+            total\_assets& 2.550109   \\
+            sales& 2.612205 \\
+            ebitda\_margin&1.978243      \\
+            leverage& 1.128960 \\
+            liquidity\_ratio& 1.002928    \\
+            interest\_coverage&2.070725  \\
+            industry\_construction1& 1.171039 \\
+            industry\_energy1& 1.148863\\
+            industry\_manufacturing1&  1.216486\\
+            industry\_retail1& 1.188852 \\
+            auditor\_big41&1.001330\\
+            high\_yield1& 1.002210 \\
+            private\_eq\_owned1& 1.300688 \\
+            private1& 1.300449 \\
+            \bottomrule
+        \end{tabular}
+        \end{table}
+
+        Variance inflation factors ranged from 1.00 to 2.6. Since all variables are below the 5.0 threshold, multicollinearity was adequately addressed.
+
+\item \textbf{Ordinary non-parametric Bootstrap}
+
+    Lastly, I applied a bootstrap with 1000 iterations over the full remaining dataset to verify the models coefficients are unbiased.
+        \begin{table}[H]
+        \centering
+        \caption{Bootstrap Results}
+        \begin{tabular}[width=5\textwidth]{@{}lccc@{}}
+        \toprule
+        Coefficient & $\beta$ & bias & std. error \\
+        \midrule
+                Intercept&-4.055872377&-5.280868e-03&0.334495560\\
+                total\_assets&0.003567458&-6.794863e-05&0.001205463\\
+                sales&-0.003942027&-2.643721e-05&0.001467739\\
+                ebitda\_margin&-1.812835821&1.941078e-02&0.957002068\\
+                leverage&1.427248689&2.398728e-04&0.425274900\\
+                liquidity\_ratio&-0.194328093&-4.671995e-03&0.107107999\\
+                interest\_coverage&-0.107528437&-2.169614e-03&0.026389646\\
+                industry\_construction1&0.600636378&-8.311266e-03&0.201811796\\
+                industry\_energy1&0.598416057&-1.158144e-02&0.212159378\\
+                industry\_manufacturing1&0.254677869&-8.754891e-04&0.178079484\\
+                industry\_retail1&0.318347110&-4.217460e-03&0.196521953\\
+                auditor\_big41&-0.421716950&3.592480e-03&0.125640972\\
+                high\_yield1&0.305646306&-2.758216e-03&0.122655655\\
+                private\_eq\_owned1&0.307515165&-3.863805e-03&0.178008129\\
+                private1&0.278561952&-2.232451e-03&0.142339512\\
+            \bottomrule
+        \end{tabular}
+        \end{table}
+            The results confirm coefficient stability.
+            The maximum bias is 0.02 for the EBITDA margin,
+              representing 2\% of the coefficient magnitude. All other biases 
+              are lower, indicating unbiased estimation. The bootstrapped SEs match, 
+              the original GLM, validating the model's variance assumptions.
+\end{enumerate}
+
+\section{Final Credit-Scoring Model}
+\subsection{Model specification}
+The penultimate model specification is:
+\begin{align*}
+\text{logit}(PD_i) &= \beta_0 + \beta_1 \text{total\_assets}_i + \beta_2 \text{sales}_i \\
+&\quad+ \beta_3 \text{leverage}_i + \beta_4 \text{liquidity\_ratio}_i + \beta_5 \text{interest\_coverage}_i \\
+&\quad+ \beta_6 \text{industry\_construction}_i + \beta_7 \text{industry\_energy}_i + \beta_8 \text{industry\_manufacturing}_i \\
+&\quad+ \beta_9 \text{industry\_retail}_i + \beta_{10} \text{auditor\_big4}_i + \beta_{11} \text{high\_yield}_i \\
+&\quad+ \beta_{12} \text{private\_eq\_owned}_i + \beta_{13} \text{private}_i + \beta_{14} \text{EBITDA\_margin}_i
+\end{align*}
+
+
+Since defaults occur in only 1.8\% of observations, simple random sampling risks creating test sets that contain no defaults,
+leading to unstable performance estimates or models that predict 'no default' for all observations.
+
+I addressed this via repeated stratified holdout validation (5 iterations, 80/20 split), where 
+each iteration randomly partitions the data while maintaining the 1.8\% default rate in both train and test sets.
+I then average over the iterations to arrive at 95\% confidence intervals for each coefficient and metric.
+For this I set up the two functions default\_model() and loopanddec(), which are included in the appendix. 
+
+With this methodology I arrived at the following 95\% confidence intervals for the coeficients:
+  \begin{table}[H]
+        \centering
+        \caption{Coeficient estimates}
+        \begin{tabular}[width=5\textwidth]{@{}lcccc@{}}
+        \toprule
+            Coefficient & $\beta$ & $\sigma$ & CI\_Lower & CI\_Upper\\
+        \midrule
+            (Intercept)&-3.9307&0.2008&-4.3242&-3.5371\\
+            total\_assets&0.0033&0.0009&0.0016&0.0051\\
+            sales&-0.0040&0.0010&-0.0060&-0.0020\\
+            ebitda\_margin&-2.3773&0.4453&-3.2502&-1.5045\\
+            leverage&1.4509&0.1673&1.1230&1.7787\\
+            liquidity\_ratio&-0.2200&0.0766&-0.3702&-0.0699\\
+            interest\_coverage&-0.1003&0.0112&-0.1223&-0.0784\\
+            industry\_construction1&0.5725&0.0631&0.4488&0.6961\\
+            industry\_energy1&0.5963&0.0584&0.4818&0.7108\\
+            industry\_manufacturing1&0.3183&0.0753&0.1708&0.4659\\
+            industry\_retail1&0.2941&0.0765&0.1442&0.4440\\
+            auditor\_big41&-0.3934&0.0673&-0.5253&-0.2615\\
+            high\_yield1&0.2348&0.0699&0.0978&0.3718\\
+            private\_eq\_owned1&0.2513&0.1106&0.0345&0.4681\\
+            private1&0.2280&0.0479&0.1342&0.3219\\
+         \bottomrule
+        \end{tabular}
+        \end{table}
+
+As the model specifies the changes in default odds per change in one or more of the predictors. 
+Therefore, to arrive at a model for default probabilities, the results need to be converted. This turns the final specification into:
+\begin{align}
+PD_i &= \frac{1}{1 + \exp\left( \beta_0 + \beta_1 \text{total\_assets}_i + \beta_2 \text{sales}_i \right. \notag \\
+&\quad + \beta_3 \text{leverage}_i + \beta_4 \text{liquidity\_ratio}_i + \beta_5 \text{interest\_coverage}_i \notag \\
+&\quad + \beta_6 \text{industry\_construction}_i + \beta_7 \text{industry\_energy}_i \notag \\
+&\quad + \beta_8 \text{industry\_manufacturing}_i + \beta_9 \text{industry\_retail}_i \notag \\
+&\quad + \beta_{10} \text{auditor\_big4}_i + \beta_{11} \text{high\_yield}_i \notag \\
+&\quad \left. + \beta_{12} \text{private\_eq\_owned}_i + \beta_{13} \text{private}_i + \beta_{14} \text{EBITDA\_margin}_i)}
+\end{align}
+
+
+
+\subsection{Variable Selection Rationale}
+
+\begin{itemize}
+    \item \textbf{Total Assets}: $e^{0.0033} = 1.0033$. A one-million-unit increase in 
+          total assets multiplies default odds by 1.0033 which is a increase of 33 bps in odds. This is chosen instead of debt, as the latter is 
+          already reflected in leverage.  The positive coefficient is counterintuitive, and could be due to its correlation with sales 
+          as they have the highest Variance inflation factors of around 2.5 in the model. Sales may provide the protective effect 
+         while assets capture overleveraged expansion, or that, larger balance sheets without corresponding sales indicate inefficient asset deployment.
+         To verify this I ran the model without each, both and with an additional interaction term between assets and sales. Neither approach improved predictive power.
+    \item \textbf{Sales}: $e^{-0.004} = 0.996$. A one-million-unit increase in 
+          sales multiplies default odds by 0.996 which is a decrease of 40 bps. 
+          As it is just slightly above the surprisingly negative effect of assets, this would support the thesis that increasing Assets without
+          an equivalent increase in sales (eg. by increasing the debt to equity ratio through additional debt) would reduce the credit quality. 
+    \item \textbf{EBITDA Margin}: $e^{-2.38}$ = $0.093$. Each 1-point increase in EBITDA margin 
+          multiplies default odds by 0.093, which is a $90.7\%$ reduction, providing the 
+          strongest protective effect.
+    \item \textbf{Leverage}: $e^{1.45} = 4.26$. A one-unit increase in leverage (e.g., from 0.5 to 1.5)
+            increases default odds by 327\%. An absolute increase of 0.1 units (e.g., 0.5→0.6) raises odds by $e^{0.1*1.451}-1 = 15.6\%$.
+            This strong effect is expected, as leverage directly measures debt burden in the firm's
+            capital structure, with higher leverage indicating greater financial distress risk.
+    \item \textbf{Liquidity Ratio}: $e^{-0.22}=0.80$. Each 1-point increase in the liquidity 
+          ratio multiplies default odds by 0.8, providing a 20\% reduction. This is also expected, as excess liquidity provides the firm
+          a buffer that allows them to pay sudden unexpected expenses without falling into bankruptcy.
+    \item \textbf{Interest Coverage}: $e^{-0.1}=0.905$. Each 1-point increase in interest coverage 
+          multiplies default odds by 0.91, which is a $9\%$ reduction. Also logical, since the Interest Coverage measures a firms 
+          ability to service its debt, with a higher ratio directly signaling a better ability to meet its interest obligations.
+    \item \textbf{Big 4 Auditor}: $e^{-0.3934}$=$0.675$. If the firm is audited by a member of the big 4, 
+          they have 32.5\% lower default odds. This makes sense on the surface, as employing a big 4 auditor should mean a
+          higher quality analysis of a firms financial statements and adequate capital structure oversight and control.
+          Though this did neither save Wirecard nor Enron.
+    \item \textbf{High Yield Debt}: $e^{0.2348}$ = $1.27$. If a firms debt is rated as high yield, its odds of default are 27\% higher. 
+            This is also logical, as a rating below BBB directly indicates a worse credit quality relative to Investment grade firms.
+            While this factor lacks statistical significance (p=0.28), it represents meaningful economic risk. The p-value reflects 
+            estimation uncertainty likely due to small high-yield subsample, not absence of effect. Given the variable's theoretical 
+            importance in credit risk and its AIC contribution, retention is justified.
+    \item \textbf{Industry}:
+        \begin{itemize}
+            \item construction: Firms in this industry have $e^{0.57}$ = $1.76$, or 76\% higher odds of default. This likely reflects the 
+             sector's cyclicality, project-based cash flows, and high working capital requirements. The industry is highly 
+          sensitive to interest rates, as these affect both financing costs and demand for real estate.
+      \item energy: Firms in this industry have $e^{0.59}$ = $1.80$, or 80\% higher odds. A main factor might be the sectors dependence
+
+                on the commodity market and associated price fluctuations, as well as expensive to maintain infrastructure.
+            \item manufacturing: Firms in this industry have $e^{0.31}$ = $1.36$ or 36\% higher odds. A possible rationale is again the 
+                sectors dependence on economic activity and the business cycle.
+            \item retail: Firms in this industry have $e^{0.29}$ = $1.33$ or 33\% higher odds. This is surprising due to the sectors resilience 
+                to the business cycle, but might be in relation to its fierce competition.
+                        \begin{figure}[H]
+                            \centering
+                            \includegraphics[width=0.8\textwidth]{~/Documents/Risk/defaultsindustry.png}
+                            \caption{Defaults grouped by industry}
+                        \end{figure}
+        \end{itemize}
+    \item \textbf{Ownership}: 
+        \begin{itemize}
+            \item PE-Investors: Compared to other firms, those that are held by private equity investors have a multiplicator on their 
+                odds of default of $e^{0.25}$ = $1.28$. Which translate into 28\% higher odds. This is unsurprising, as one of the main 
+                strategies of private equity is increasing the companies leverage to scale operations, discipline management or pay out 
+                their investors.
+            \item Privately Owned: In comparison, private firms have a multiplicator of $e^{0.228}$ = $1.256$. This translates into 26\% higher odds.
+                The reason for this could be less regulatory scrutiny and disclosure requirements leading to potentially lower governance standards. Furthermore
+                they lack access to public equity capital to raise additional funding to avert distress.
+        \end{itemize}
+\end{itemize}
+
+\subsection{Model Evaluation and Discussion}
+         \begin{table}[H]
+        \centering
+        \caption{Model Evaluation}
+        \begin{tabular}[width=5\textwidth]{@{}lcccc@{}}
+        \toprule
+            Metric & Value & $\sigma$   & CI\_Lower   &  CI\_Upper\\
+        \midrule
+            Validation Error&0.4125& 0.04&0.3341& 0.4909\\
+            Accuracy&0.5875& 0.04&0.5091& 0.6659\\
+            Recall&0.7852& 0.0406&0.7057& 0.8647\\
+            Precision&0.0337& 0.0035&0.0268& 0.0405 \\
+            F1-Score&0.0645& 0.0064&0.0519& 0.0771\\
+            Specificity&0.5839 & 0.0409 &0.5038 & 0.664\\
+            T1 Error&0.4161 & 0.0409 &0.336 & 0.496\\
+            T2 Error&0.2148 & 0.0406 &0.1353 & 0.2943\\
+            AIC&2053& 11&2030& 2075\\
+            BIC&2164& 11&2141& 2186\\
+            Tjurs Pseudo R²&0.014& 0.0022&0.0097& 0.0183\\
+            McFadden Pseudo R²&0.0649&0.0053&0.0546&0.0752\\
+         \bottomrule
+        \end{tabular}
+        \end{table}
+        \begin{figure}[H]
+            \centering
+            \includegraphics[width=0.8\textwidth]{~/Documents/Risk/rocfinal.png}
+            \caption{ROC Curve of final model}
+        \end{figure}
+
+
+
+
+Recall=75.8\% captures most defaults at cost of precision ($3.5\%$),
+appropriate for risk management prioritizing Type II error minimization. 
+ The model ranks risk effectively, its AUC of 0.76 exceeding random classification (0.50) by a substantial margin. 
+ This means a $76\%$ probability the model ranks a random defaulter more likely to default than a random non-defaulter. 
+ While the McFadden R² of 0.065 is modest, it is within the typical range for rare-event logistic models (0.05-0.15). 
+    In credit risk management, Type II errors (lending to defaulters) impose 
+    greater costs than Type I errors (rejecting creditworthy borrowers). This asymmetry 
+    justifies the model's Youden-optimal 0.013 cutoff, which accepts a 41.6\% 
+    Type I error rate to achieve a 21.5\% Type II error rate.
+    
+ \begin{table}[H]
+\centering
+\caption{Validation Confusion Matrix (optimal cutoff, representative fold)}
+\begin{tabular}{@{}ccc@{}}
+\toprule
+& Predicted 0 & Predicted 1 \\
+\midrule
+Actual 0 & 1505 & 1441 \\
+Actual 1 & 10 & 44 \\
+\bottomrule
+\end{tabular}
+\end{table}
+    However, the resulting 3.4\% precision means 96.6\% of flagged accounts are 
+    false positives. For a 1,000-loan portfolio, the model would flag 490 
+    accounts for review, of which only 17 would actually default. This creates 
+    substantial operational burden
+
+\section{Appendix}
+\begin{verbatim}
+
+default_model <- function(indis) { 
+    trainingset <- createDataPartition(y=comp_data$default_flag, p=0.8, list= FALSE)
+    #trainingset <- sample(nrow(comp_data), size=floor(nrow(comp_data)*0.8))
+    train <- comp_data[trainingset, ]
+    test  <- comp_data[-trainingset, ]
+    
+    if (nrow(test) == 0) {
+        test <- train
+    }
+
+    model_heart <- as.formula(paste("default_flag ~", paste(indis, collapse = " + ")))
+    model_train <- glm(model_heart, data = train, family = binomial)
+    pred_test_prob <- predict(model_train, newdata = test, type = "response")
+    
+    roc_obj <- roc(test$default_flag, pred_test_prob)
+    plot(roc_obj, col = "blue", main = "ROC Curve", print.auc = TRUE) 
+    coords <- coords(roc_obj, "best", ret = "threshold", best.method = "youden")
+    cutoff <- as.numeric(coords)
+    pred_test_class <- ifelse(pred_test_prob > cutoff, 1, 0)
+    
+    val_error = mean(pred_test_class != test$default_flag)
+    conf_mat <- table(Data = test$default_flag, Model = pred_test_class)
+    TP <- conf_mat[2, 2]
+    TN <- conf_mat[1, 1]
+    FP <- conf_mat[1, 2]
+    FN <- conf_mat[2, 1]
+    
+    accuracy <- ((TP + TN) / (TP + TN + FP + FN))
+    recall <- (TP / (TP + FN))
+    precision <- (TP / (TP + FP))
+    f1_score <- (2 * (precision * recall) / (precision + recall))
+    specificity <- (TN / (TN + FP))
+    type1_error <- (FP / (FP + TN))
+    type2_error <- (FN / (FN + TP))
+    aic <- AIC(model_train)
+    bic <- BIC(model_train)
+    tjurpsr2 <- r2_tjur(model_train)
+    faddenpsr2 <- r2_mcfadden(model_train, verbose = FALSE)$R2
+    anova <- summary(model_train)
+    vif <- VIF(model_train)
+    
+    return(list(
+        model = model_train,  
+        coef = coef(model_train),
+        cutoff = round(cutoff,4),
+        conf_mat = round(conf_mat,4),
+        val_error = round(val_error,4),
+        accuracy = round(accuracy,4),
+        recall = round(recall,4),
+        precision = round(precision,4),
+        f1_score = round(f1_score,4),
+        specificity = round(specificity,4),
+        type1_error = round(type1_error,4),
+        type2_error = round(type2_error,4),
+        aic = round(aic,4),
+        bic = round(bic,4),
+        faddenpsr2 =round(faddenpsr2,4), 
+        tjurpsr2 = round(tjurpsr2,4),
+        anova = anova,
+        vif = vif
+    ))
+}
+
+loopanddesc <- function(model,n=5) {
+    replicatedmodel <- replicate(n, default_model(model), simplify = FALSE)
+    conf_mat <- lapply(replicatedmodel, `[[`, "conf_mat")
+    models <- lapply(replicatedmodel, `[[`, "model")
+    val_error <- sapply(replicatedmodel, `[[`, "val_error")
+    accuracy<- sapply(replicatedmodel, `[[`, "accuracy")
+    recall <- sapply(replicatedmodel, `[[`, "recall")
+    precision<- sapply(replicatedmodel, `[[`, "precision")
+    f1_score <- sapply(replicatedmodel, `[[`, "f1_score")
+    specificity <- sapply(replicatedmodel, `[[`, "specificity") 
+    type1_error <- sapply(replicatedmodel, `[[`, "type1_error")
+    type2_error <- sapply(replicatedmodel, `[[`, "type2_error")
+    aic <- sapply(replicatedmodel, `[[`, "aic")
+    bic <- sapply(replicatedmodel, `[[`, "bic")
+    tjurpsr2 <- sapply(replicatedmodel, `[[`, "tjurpsr2")
+    faddenpsr2 <- sapply(replicatedmodel, `[[`, "faddenpsr2")
+    coef_table <- sapply(models, coef) 
+    coef_means <- rowMeans(coef_table)
+    coef_sds   <- apply(coef_table, 1, sd)
+    coef_ci_lower <- coef_means - 1.96 * coef_sds
+    coef_ci_upper <- coef_means + 1.96 * coef_sds
+    coefs_summary <- data.frame(
+        Estimate = round(coef_means,4),
+        SD = round(coef_sds,4),
+        CI_Lower = round(coef_ci_lower,4),
+        CI_Upper = round(coef_ci_upper,4)
+    )
+    print(coefs_summary)
+    print(glue('
+    Validation Error&   {round(mean(val_error),4)}   & {round(sd(val_error),4)}   &{round(mean(val_error)-1.96*sd(val_error),4)}     & {round(mean(val_error)+1.96*sd(val_error),4)}  
+    Accuracy&           {round(mean(accuracy),4)}    & {round(sd(accuracy),4)}    &{round(mean(accuracy)-1.96*sd(accuracy),4)}       & {round(mean(accuracy)+1.96*sd(accuracy),4)}  
+    Recall&             {round(mean(recall),4)}      & {round(sd(recall),4)}      &{round(mean(recall)-1.96*sd(recall),4)}           & {round(mean(recall)+1.96*sd(recall),4)}  
+    Precision&          {round(mean(precision),4)}   & {round(sd(precision),4)}   &{round(mean(precision)-1.96*sd(precision),4)}     & {round(mean(precision)+1.96*sd(precision),4)} 
+    F1&                 {round(mean(f1_score),4)}    & {round(sd(f1_score),4)}    &{round(mean(f1_score)-1.96*sd(f1_score),4)}       & {round(mean(f1_score)+1.96*sd(f1_score),4)}  
+    Secificity&         {round(mean(specificity),4)} & {round(sd(specificity),4)} &{round(mean(specificity)-1.96*sd(specificity),4)} & {round(mean(specificity)+1.96*sd(specificity),4)}  
+    T1 Error&           {round(mean(type1_error),4)} & {round(sd(type1_error),4)} &{round(mean(type1_error)-1.96*sd(type1_error),4)} & {round(mean(type1_error)+1.96*sd(type1_error),4)}  
+    T2 Error&           {round(mean(type2_error),4)} & {round(sd(type2_error),4)} &{round(mean(type2_error)-1.96*sd(type2_error),4)} & {round(mean(type2_error)+1.96*sd(type2_error),4)}  
+    AIC&                {round(mean(aic),4)}         & {round(sd(aic),4)}         &{round(mean(aic)-1.96*sd(aic),4)}                 & {round(mean(aic)+1.96*sd(aic),4)}  
+    BIC&                {round(mean(bic),4)}         & {round(sd(bic),4)}         &{round(mean(bic)-1.96*sd(bic),4)}                 & {round(mean(bic)+1.96*sd(bic),4)}  
+    Tjurs Pseudo R²&    {round(mean(tjurpsr2),4)}    & {round(sd(tjurpsr2),4)}    &{round(mean(tjurpsr2)-1.96*sd(tjurpsr2),4)}       & {round(mean(tjurpsr2)+1.96*sd(tjurpsr2),4)}  
+    McFadden Pseudo R²& {round(mean(faddenpsr2),4)}  & {round(sd(faddenpsr2),4)}  &{round(mean(faddenpsr2)-1.96*sd(faddenpsr2),4)}   & {round(mean(faddenpsr2)+1.96*sd(faddenpsr2),4)}
+          '))
+}
+\end{verbatim}
+
+\end{document}
